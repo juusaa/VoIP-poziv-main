@@ -44,7 +44,7 @@ def end_call(manager):
 
     #Provjera stanja poziva
     with manager.lock:
-        if manager.state != "ACTIVE":
+        if manager.state not in ("ACTIVE", "HELD"):
             print("Nema aktivnog poziva.")
             return
 
@@ -103,7 +103,7 @@ def handle_bye(manager, conn, headers):
     #Provjera podataka o pozivu
     with manager.lock:
         if (
-            manager.state != "ACTIVE"
+            manager.state not in ("ACTIVE", "HELD")
             or manager.call_id != call_id
             or manager.peer != caller
             or headers.get("To") != manager.username

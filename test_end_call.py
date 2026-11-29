@@ -4,6 +4,7 @@ import threading
 from client import register_user
 from accept_reject import CallManager
 from end_call import lookup_address, end_call
+from hold_resume import change_hold_state
 
 # Registracija korisnika
 username = input("Unesite korisnicko ime: ")
@@ -20,7 +21,7 @@ manager = CallManager(username)
 # Osluskivanje dolaznih poruka
 threading.Thread(target=manager.listen, args=(server_sock,), daemon=True).start()
 
-print("\nDostupne komande: call, accept, reject, end, status, exit")
+print("\nDostupne komande: call, accept, reject, end, hold, resume, status, exit")
 
 # Izvrsavanje komandi
 while True:
@@ -46,6 +47,9 @@ while True:
 
     elif command == "end":
         end_call(manager)
+
+    elif command in ("hold", "resume"):
+        change_hold_state(manager, command.upper())
 
     elif command == "status":
         print(f"Trenutno stanje: {manager.state}")
