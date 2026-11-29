@@ -88,6 +88,11 @@ class CallManager:
                 command, headers = parse_message(data)
 
                 # Obrada zavrsetka poziva
+                if command in ("HOLD", "RESUME"):
+                    from hold_resume import handle_hold_resume
+                    handle_hold_resume(self, conn, command, headers)
+                    return
+
                 if command == "BYE":
                     from end_call import handle_bye
                     handle_bye(self, conn, headers)
