@@ -1,0 +1,88 @@
+\section*{Izbor transportnog protokola}
+Za razmjenu signalizacijskih poruka odabran je TCP (SOCK\_STREAM), pri čemu registrar sluša na portu 5060, a klijenti slušaju na svom dodijeljenom/unesenom portu. TCP osigurava pouzdanost, kontrolu grešaka i očuvanje redoslijeda poruka bez potrebe za vlastitim mehanizmom retransmisije na aplikacijskom nivou. Govorni tok (G.711) se nakon uspostavljanja poziva prenosi direktno između klijenata zasebnim UDP tokom, bez prolaska kroz registrar.
+
+\section*{Uloga registara u signalizacijskom protokolu}
+Registrar (registar.py) održava u memoriji evidenciju aktivnih korisnika (username -> ip:port). Obraduje zahtjeve REGISTER (evidentira korisnika i Reply-To adresu te vraća 200 OK) i LOOKUP (provjerava da li je ciljni korisnik registrovan i vraća 302 Moved Temporarily sa Contact adresom ili 404 Not Found sa Message: Korisnik nije registrovan). Signalizacija samog poziva (INVITE, 180 Ringing, 200 OK, ACK, 603 Decline, 486 Busy Here, BYE) ide direktno između klijenata nakon što pozivalac dobije adresu preko LOOKUP.\newline
+
+\section*{Format poruka i obavezna polja}
+Za razmjenu signalizacijskih poruka definisan je vlastiti tekstualni protokol po uzoru na SIP, prilagođen potrebama projekta. Poruke su tekstualne, sa početnom linijom (naziv komande ili statusnog koda) i zaglavljima u obliku \texttt{Ključ: Vrijednost}, razdvojene praznim redom.
+
+\input{tabela}
+
+
+\subsubsection*{Primjer zahtjeva za registraciju (\texttt{REGISTER})}
+\begin{verbatim}
+REGISTER
+Call-ID: 100
+Seq: 1
+From: korisnikA
+To: registrar
+Reply-To: 127.0.0.1:5061
+
+\end{verbatim}
+
+\subsubsection*{Primjer zahtjeva za poziv (\texttt{INVITE})}
+\begin{verbatim}
+INVITE
+Call-ID: 550e8400-e29b-41d4-a716-446655440000
+Seq: 1
+From: korisnikA
+To: korisnikB
+
+\end{verbatim}
+
+\subsubsection*{Primjer odgovora (\texttt{200 OK} na \texttt{REGISTER})}
+\begin{verbatim}
+200 OK
+Call-ID: 100
+Seq: 1
+From: registrar
+To: korisnikA
+
+\end{verbatim}
+
+\iffalse
+\noindent Pored navedenih polja, određene poruke sadrže i dodatne podatke potrebne za izvršavanje konkretne operacije. Prilikom uspostavljanja poziva, poruka INVITE sadrži i informacije o budućem govornom toku:
+\begin{itemize}
+    \item media\_ip – IP adresa na kojoj klijent prima govorne pakete;
+    \item media\_port – UDP port namijenjen prijemu govornih paketa;
+    \item codec – korišteni G.711 codec (μ-law ili A-law);
+    \item sample\_rate – frekvencija uzorkovanja od 8000 Hz;
+    \item packet\_ms – trajanje govora u jednom paketu, 20 ms.
+\end{itemize}
+\fi
+
+\section*{Definisane poruke, pošiljaoci/primaoci i promjene stanja}
+
+\input{tabela2}
+Klijent prvo upitom \texttt{LOOKUP} pribavlja mrežnu adresu ciljnog korisnika od registrara (ili dobija \texttt{404 Not Found} ako korisnik nije registrovan), nakon čega se signalizacija poziva odvija direktno između klijenata. Odbijanje poziva (\texttt{603 Decline}), zauzetost (\texttt{486 Busy Here}) ili istek vremena čekanja vraćaju učesnike u početno stanje, dok \texttt{HOLD} i \texttt{RESUME} omogućavaju pauziranje i nastavak razgovora uz opciju prekida (\texttt{BYE}) i dok je poziv na čekanju.
+
+\section*{Stanja poziva}
+\input{tabela3}
+Mrežni tok poziva u klijentu (\texttt{CallManager}) koristi stanja \texttt{IDLE}, \texttt{CALLING}, \texttt{RINGING}, \texttt{INCOMING}, \texttt{CONNECTING} i \texttt{ACTIVE}, dok je logika stavljanja na čekanje modelirana kroz \texttt{CallStateMachine} (\texttt{Aktivan}, \texttt{Na čekanju}, \texttt{Završen}). Nakon odbijanja, greške ili završetka poziva klijent se vraća u stanje mirovanja (\texttt{IDLE}).
+
+\section*{Primjer kompletne razmjene poruka}
+\begin{enumerate}
+    \item Klijent A šalje REGISTER registraru (Reply-To: 127.0.0.1:<portA>), a registrar vraća 200 OK.
+    \item Klijent B šalje REGISTER registraru (Reply-To: 127.0.0.1:<portB>), a registrar vraća 200 OK.
+    \item Klijent A šalje LOOKUP registraru za korisnika B i dobija 302 Moved Temporarily sa Contact: 127.0.0.1:<portB>
+    \item Klijent A prelazi u CALLING i šalje direktno Klijentu B poruku INVITE.
+    \item Klijent B (u stanju IDLE) prelazi u INCOMING i šalje direktno Klijentu A 180 Ringing.
+    \item Klijent A prima 180 Ringing i prelazi u RINGING.
+    \item Korisnik B prihvata poziv (accept), pa Klijent B šalje 200 OK.
+    \item Klijent A prima 200 OK, šalje ACK i prelazi u ACTIVE; po prijemu ACK i Klijent B prelazi u ACTIVE.
+    \item Klijenti razmjenjuju govorne pakete direktno putem UDP-a.
+    \item Jedan klijent (npr. A) pokreće prekid (end), šalje BYE direktno Klijentu B i dobija 200 OK, nakon čega oba klijenta prelaze u IDLE.
+\end{enumerate}
+
+\section*{Arhitektonska odluka (Architecture Decision Record)}
+\subsection*{ADR-001: Izbor transportnog protokola i uloga registrara}
+
+\begin{itemize}
+    \item \textbf{Status:} Prihvaćeno.
+    \item \textbf{Kontekst:} Sistem zahtijeva pouzdanu registraciju klijenata, pronalazak njihove mrežne adrese i uspostavu/prekid VoIP poziva između dva klijenta.
+    \item \textbf{Odluka:} Za signalizaciju je odabran TCP zbog pouzdane isporuke, kontrole grešaka i očuvanja redoslijeda poruka bez ručne retransmisije, dok je za govorni tok odabran UDP direktno između klijenata zbog manjeg kašnjenja u stvarnom vremenu. Registrar služi kao centralni imenik aktivnih korisnika (REGISTER i LOOKUP), dok se same poruke poziva razmjenjuju direktno između klijenata radi jednostavnije signalizacijske putanje nakon pronalaska adrese.
+    \item \textbf{Posljedice:} Pouzdana razmjena signalizacijskih poruka i nisko kašnjenje za govor, uz uslov da klijent čeka na dolaznim TCP portovima i da se u narednim iteracijama doda HOLD/RESUME i parametri medija u INVITE.
+\end{itemize}
+
+
