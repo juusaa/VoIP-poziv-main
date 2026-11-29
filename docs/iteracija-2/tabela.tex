@@ -1,0 +1,17 @@
+\begin{table}[H]
+\centering
+\caption{Obavezni elementi i zaglavlja signalizacijskih poruka}
+\label{tab:obavezna-polja}
+\begin{tabular}{|l|p{10.5cm}|}
+\hline
+\textbf{Polje} & \textbf{Opis i upotreba} \\ \hline
+\texttt{Call-ID} & Jedinstveni identifikator poruke ili poziva (npr. \texttt{100} za \texttt{REGISTER}, \texttt{200} za \texttt{LOOKUP}, UUID vrijednost za uspostavu poziva). \\ \hline
+\texttt{Seq} & Redni broj poruke koji omogućava praćenje redoslijeda razmjene poruka (u osnovnim zahtjevima postavljen na \texttt{1}). \\ \hline
+\texttt{From} & Korisničko ime pošiljaoca poruke. \\ \hline
+\texttt{To} & Korisničko ime primaoca poruke (npr. \texttt{registrar}, ciljni korisnik ili učesnik kojem se šalje odgovor). \\ \hline
+\texttt{Reply-To} & Mrežna adresa i port (\texttt{ip:port}) klijenta za prijem dolaznih zahtjeva; šalje se u poruci \texttt{REGISTER}. \\ \hline
+\texttt{Contact} & Mrežna adresa i port (\texttt{ip:port}) pronađenog korisnika u odgovoru \texttt{302 Moved Temporarily} na zahtjev \texttt{LOOKUP}. \\ \hline
+\texttt{Message} & Tekstualni opis greške u odgovoru \texttt{404 Not Found} (npr. \texttt{Korisnik nije registrovan}). \\ \hline
+\texttt{State} & Naziv novog stanja u odgovoru \texttt{200 OK} prilikom obrade \texttt{HOLD}, \texttt{RESUME} ili \texttt{BYE} u \texttt{CallStateMachine} (npr. \texttt{Na čekanju}, \texttt{Aktivan}, \texttt{Završen}). \\ \hline
+\end{tabular}
+\end{table}

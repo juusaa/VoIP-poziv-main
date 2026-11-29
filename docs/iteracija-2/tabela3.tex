@@ -1,0 +1,16 @@
+\begin{table}[H]
+\centering
+\caption{Stanja poziva u klijentu (\texttt{CallManager})}
+\label{tab:stanja-poziva}
+\begin{tabular}{|l|p{10cm}|}
+\hline
+\textbf{Stanje} & \textbf{Opis} \\ \hline
+\texttt{IDLE} & Početno stanje; klijent je spreman za upućivanje ili prijem poziva. \\ \hline
+\texttt{CALLING} & Klijent je poslao \texttt{INVITE} i čeka odgovore pozvanog klijenta. \\ \hline
+\texttt{RINGING} & Pozvani klijent je poslao \texttt{180 Ringing}; čeka se prihvatanje ili odbijanje. \\ \hline
+\texttt{INCOMING} & Klijentu je stigao \texttt{INVITE} (dok je bio u \texttt{IDLE}) i čeka se odluka korisnika (\texttt{accept} ili \texttt{reject}). \\ \hline
+\texttt{CONNECTING} & Kratkotrajno prijelazno stanje prilikom obrade korisnikove odluke (\texttt{accept} ili \texttt{reject}). \\ \hline
+\texttt{ACTIVE} & Poziv je uspostavljen (nakon razmjene \texttt{200 OK} i \texttt{ACK}); u toku je razgovor. \\ \hline
+\texttt{Na čekanju} (\texttt{HELD}) & Poziv je privremeno na čekanju nakon \texttt{HOLD}; prelazi u \texttt{Aktivan} na \texttt{RESUME} ili u \texttt{Završen} na \texttt{BYE}. \\ \hline
+\end{tabular}
+\end{table}
