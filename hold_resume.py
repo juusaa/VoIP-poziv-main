@@ -1,99 +1,166 @@
-class CallStateMachine:
-    def __init__(self, call_id, caller, callee):
-        self.call_id = call_id
-        self.caller = caller
-        self.callee = callee
-        # Početno stanje pretpostavljamo da je već uspostavljen poziv
-        self.state = "Aktivan"
-        print(f"[POZIV {self.call_id}] Stanje: {self.state}")
-
-    def handle_signal(self, command):
-        """Obrada signalizacijskih poruka i prelazak u nova stanja"""
-        command = command.strip().upper()
-
-        if self.state == "Aktivan":
-            if command == "HOLD":
-                self.state = "Na čekanju"
-                print(f"[POZIV {self.call_id}] Signal HOLD primljen/poslan -> Novo stanje: {self.state}")
-                return "200 OK\nState: Na čekanju\n\n"
-            elif command == "BYE":
-                self.state = "Završen"
-                print(f"[POZIV {self.call_id}] Poziv završen -> Novo stanje: {self.state}")
-                return "200 OK\nState: Završen\n\n"
-
-        elif self.state == "Na čekanju":
-            if command == "RESUME":
-                self.state = "Aktivan"
-                print(f"[POZIV {self.call_id}] Signal RESUME primljen/poslan -> Novo stanje: {self.state}")
-                return "200 OK\nState: Aktivan\n\n"
-            elif command == "BYE":
-                # Kriterij iz zadatka: prekid poziva dok je na čekanju!
-                self.state = "Završen"
-                print(f"[POZIV {self.call_id}] Prekid poziva dok je bio na čekanju -> Novo stanje: {self.state}")
-                return "200 OK\nState: Završen\n\n"
-
-        return "400 Bad Request\nMessage: Nevažeća komanda za trenutno stanje\n\n"
-
-# Veza postojece lokalne logike s mreznim CallManager objektom.
 import socket
 
-from call_ringing import parse_message, receive_message
-from end_call import lookup_address
 
+class HoldResumeMixin:
 
-STATE_NAMES = {"ACTIVE": "Aktivan", "HELD": "Na čekanju"}
-TRANSITIONS = {"HOLD": ("ACTIVE", "HELD"), "RESUME": ("HELD", "ACTIVE")}
+    # Nazivi stanja za prikaz korisniku
+    STATE_NAMES = {
+        "ACTIVE": "Aktivan",
+        "HELD": "Na čekanju"
+    }
 
+    # Dozvoljeni prelazi izmedju stanja
+    TRANSITIONS = {
+        "HOLD": ("ACTIVE", "HELD", "HOLD_PENDING"),
+        "RESUME": ("HELD", "ACTIVE", "RESUME_PENDING"),
+    }
 
-def handle_hold_resume(manager, conn, command, headers):
-    expected, target_state = TRANSITIONS[command]
-    call_id = headers.get("Call-ID")
-    sender = headers.get("From")
-    with manager.lock:
-        if (manager.state != expected or manager.call_id != call_id
-                or manager.peer != sender or headers.get("To") != manager.username):
-            manager.send_message(conn, "400 Bad Request", call_id or "0", sender or "unknown")
-            return
-        machine = CallStateMachine(call_id, sender, manager.username)
-        machine.state = STATE_NAMES[expected]
-        machine.handle_signal(command)
-        manager.send_message(conn, "200 OK", call_id, sender)
-        manager.state = target_state
-        print(f"Stanje: {machine.state}")
+    # Obrada primljene HOLD poruke
+    def handle_hold(self, message, conn):
 
+        return self._handle_state_change(
+            message, conn, "HOLD"
+        )
 
-def change_hold_state(manager, command):
-    expected, target_state = TRANSITIONS[command]
-    pending = "HOLD_PENDING" if command == "HOLD" else "RESUME_PENDING"
-    with manager.lock:
-        if manager.state != expected:
-            print("Komanda nije dozvoljena u trenutnom stanju.")
-            return
-        call_id, peer = manager.call_id, manager.peer
-        manager.state = pending
-    try:
-        address = lookup_address(manager.username, peer)
-        if address is None:
-            return
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(address)
-            manager.send_message(sock, command, call_id, peer)
-            response, headers = parse_message(receive_message(sock))
-        with manager.lock:
-            # Druga strana je u medjuvremenu mogla zavrsiti poziv.
-            if manager.call_id != call_id or manager.state != pending:
-                return
-            if (response == "200 OK" and headers.get("Call-ID") == call_id
-                    and headers.get("From") == peer
-                    and headers.get("To") == manager.username):
-                manager.state = target_state
-                print(f"Stanje: {STATE_NAMES[target_state]}")
-            else:
-                print("Promjena stanja nije potvrdjena.")
-    except OSError as error:
-        print(f"Greska pri promjeni stanja: {error}")
-    finally:
-        with manager.lock:
-            if manager.call_id == call_id and manager.state == pending:
-                manager.state = expected
+    # Obrada primljene RESUME poruke
+    def handle_resume(self, message, conn):
+
+        return self._handle_state_change(
+            message, conn, "RESUME"
+        )
+
+    # Zajednicka metoda za obradu promjene stanja
+    def _handle_state_change(self, message, conn, command):
+
+        expected, target, pending = self.TRANSITIONS[command]
+
+        with self.lock:
+
+            valid = (
+                self.state == expected
+                and self._valid_peer_message(message)
+            )
+
+            if valid:
+                self.state = target
+
+        # Neispravna komanda za trenutno stanje
+        if not valid:
+
+            self.send_message(
+                conn,
+                "400 Bad Request",
+                message.headers.get("Call-ID") or "0",
+                message.headers.get("From") or "unknown"
+            )
+
+            return False
+
+        # Potvrda promjene stanja
+        self.send_message(
+            conn,
+            "200 OK",
+            self.call_id,
+            self.peer
+        )
+
+        print(f"Stanje: {self.STATE_NAMES[target]}")
+
+        return True
+
+    # Stavljanje poziva na cekanje
+    def hold_call(self):
+
+        return self.change_hold_state("HOLD")
+
+    # Nastavljanje poziva
+    def resume_call(self):
+
+        return self.change_hold_state("RESUME")
+
+    # Slanje zahtjeva za promjenu stanja
+    def change_hold_state(self, command):
+
+        expected, target_state, pending = self.TRANSITIONS[command]
+
+        with self.lock:
+
+            if self.state != expected:
+
+                print("Komanda nije dozvoljena u trenutnom stanju.")
+                return False
+
+            call_id = self.call_id
+            peer = self.peer
+
+            self.state = pending
+
+        try:
+
+            # Pronalazenje adrese drugog korisnika
+            address = self.lookup_address(peer)
+
+            if address is None:
+                return False
+
+            # Uspostavljanje TCP konekcije
+            with socket.socket(
+                socket.AF_INET,
+                socket.SOCK_STREAM
+            ) as sock:
+
+                sock.settimeout(5)
+                sock.connect(address)
+
+                # Slanje HOLD ili RESUME poruke
+                self.send_message(
+                    sock, command, call_id, peer
+                )
+
+                # Prijem odgovora
+                response = self.receive_message(sock)
+
+            with self.lock:
+
+                # Druga strana je u medjuvremenu
+                # mogla zavrsiti poziv
+                if (
+                    self.call_id != call_id
+                    or self.state != pending
+                ):
+                    return False
+
+                valid = (
+                    response.command == "200 OK"
+                    and response.headers.get("Call-ID") == call_id
+                    and response.headers.get("From") == peer
+                    and response.headers.get("To") == self.username
+                )
+
+                if valid:
+                    self.state = target_state
+
+            if valid:
+
+                print(f"Stanje: {self.STATE_NAMES[target_state]}")
+                return True
+
+            print("Promjena stanja nije potvrdjena.")
+            return False
+
+        except (OSError, ValueError) as error:
+
+            print(f"Greska pri promjeni stanja: {error}")
+            return False
+
+        finally:
+
+            # Povratak u prethodno stanje ako
+            # promjena nije uspjesno izvrsena
+            with self.lock:
+
+                if (
+                    self.call_id == call_id
+                    and self.state == pending
+                ):
+                    self.state = expected
