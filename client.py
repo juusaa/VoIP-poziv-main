@@ -1,29 +1,44 @@
-"""Klijent za registraciju i pronalaženje VoIP korisnika.
+"""VoIP klijent za registraciju i upravljanje stanjem poziva.
 
-Modul sadrži početnu klasu VoIPClient. Ona čuva identitet
-korisnika, adresu za prijem poziva i adresu registrara.
+Klasa VoIPClient čuva identitet korisnika, adresu registrara
+i zajedničko stanje poziva. Komunikacija s registrarom koristi
+REGISTER i LOOKUP zahtjeve.
 
-U ovom koraku implementirana je komunikacija s registrarom.
-Upravljanje pozivima dodaje se prilikom povezivanja ostalih
-modula refaktorisanog sistema.
+Obrada upućivanja poziva i zvonjenja delegirana je komponenti
+CallRinging. Preostali moduli dodaju svoje metode u isti rječnik
+handlers i koriste isto stanje klijenta.
 
-Pretpostavljeni interfejs klase iz sip.py:
-    SIPMessage(command=..., headers=..., body=...)
-    SIPMessage.parse(text) -> SIPMessage
-    message.serialize() -> str
+Zavisnosti:
+    sip.py:
+        SIPMessage(command=..., headers=..., body=...)
+        SIPMessage.parse(text) -> SIPMessage
+        message.serialize() -> str
+
+    call_ringing.py:
+        CallRinging(client)
+        handle_invite(connection, message)
+        handle_ringing(connection, message)
+
+    Interfejs SIPMessage.parse i serialize je pretpostavljen
+    i mora se uskladiti sa stvarnom implementacijom US-04.
 
 Ograničenja:
-    Prijem odgovora koristi jedan recv(1024). Pouzdan prijem
-    cijele TCP poruke i vremenska ograničenja treba uskladiti
-    s ostatkom sistema.
+    Odgovor registrara prima se jednim recv(1024) pozivom.
+    Pouzdano čitanje cijele TCP poruke i vremenska ograničenja
+    treba uskladiti s ostatkom sistema.
 
-    Registracija ne pokreće klijentski server. Prije registracije
-    pozivajući kod treba pripremiti soket koji sluša na adresi
-    navedenoj u Reply-To zaglavlju.
+    Ovaj modul ne pokreće server za dolazne pozive niti
+    korisnički interfejs. Registracija sama ne otvara port
+    naveden u Reply-To zaglavlju.
+
+    Dispatcher trenutno registruje INVITE i 180 Ringing.
+    Preostali handleri dodaju se tokom povezivanja modula.
 """
 
 import socket
+import threading
 
+from call_ringing import CallRinging
 from sip import SIPMessage
 
 
@@ -32,18 +47,26 @@ REGISTRAR_PORT = 5060
 
 
 class VoIPClient:
-    """Upravljaj identitetom klijenta i zahtjevima registraru.
+    """Upravljaj identitetom, registracijom i stanjem poziva.
 
-    Svaka instanca predstavlja jednog korisnika. Konfiguracija
-    registrara i klijentske adrese čuva se u objektu, čime se
-    omogućava korištenje različitih adresa bez izmjene metoda.
+    Jedna instanca predstavlja jednog korisnika. Sve komponente
+    upravljanja pozivom koriste ovaj objekat, čime se izbjegava
+    vođenje više nezavisnih evidencija istog poziva.
 
     Attributes:
         username (str): Korisničko ime klijenta.
         listening_host (str): Adresa koju klijent prijavljuje
             registraru za prijem dolazne signalizacije.
         listening_port (int): Port za prijem dolaznih poziva.
-        registrar_address (tuple): IP adresa i port registrara.
+        registrar_address (tuple): Adresa i port registrara.
+        state (str): Trenutno stanje poziva, početno IDLE.
+        call_id (str | None): Identifikator tekućeg poziva.
+        peer (str | None): Korisničko ime drugog učesnika.
+        decision (str | None): Odluka o dolaznom pozivu.
+        lock: Zaključavanje zajedničkog stanja poziva.
+        event: Događaj za obavještavanje o odluci korisnika.
+        call_ringing (CallRinging): Obrada početka poziva.
+        handlers (dict): Rječnik komandi i pripadajućih metoda.
     """
 
     def __init__(
@@ -73,6 +96,26 @@ class VoIPClient:
             registrar_port,
         )
 
+        # Sve komponente koriste iste podatke o tekućem pozivu.
+        self.state = "IDLE"
+        self.call_id = None
+        self.peer = None
+        self.decision = None
+
+        # Mrežna obrada i korisnički interfejs mogu pristupati
+        # stanju iz različitih niti.
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+
+        self.call_ringing = CallRinging(self)
+
+        # Preostali moduli proširuju ovaj rječnik svojim
+        # handlerima, bez uvođenja if/elif lanca.
+        self.handlers = {
+            "INVITE": self.call_ringing.handle_invite,
+            "180 Ringing": self.call_ringing.handle_ringing,
+        }
+
     def send_to_registrar(self, message):
         """Pošalji zahtjev registraru i vrati parsirani odgovor.
 
@@ -96,7 +139,7 @@ class VoIPClient:
 
         Note:
             Greške se prosljeđuju pozivaocu. Korisnički interfejs
-            kasnije odlučuje kako ih prikazati korisniku.
+            odlučuje kako ih prikazati korisniku.
         """
         with socket.socket(
             socket.AF_INET,
@@ -136,8 +179,8 @@ class VoIPClient:
         message = SIPMessage(
             command="REGISTER",
             headers={
-                # Fiksne vrijednosti zadržane su radi
-                # kompatibilnosti s prethodnom iteracijom.
+                # Vrijednosti su zadržane iz prethodne verzije.
+                # Nisu jedinstveni identifikatori registracija.
                 "Call-ID": "100",
                 "Seq": "1",
                 "From": self.username,
@@ -155,7 +198,7 @@ class VoIPClient:
     def lookup_user(self, target_user):
         """Zatraži prijavljenu adresu drugog korisnika.
 
-        Ova metoda samo pronalazi korisnika. Ne upućuje poziv
+        Metoda samo pronalazi korisnika. Ne upućuje poziv
         i ne provjerava njegovu zauzetost ili dostupnost.
 
         Args:
@@ -183,3 +226,72 @@ class VoIPClient:
         )
 
         return self.send_to_registrar(message)
+
+    def dispatch(self, connection, message):
+        """Usmjeri klijentsku poruku na registrovani handler.
+
+        Svi handleri primaju istu kombinaciju argumenata:
+        connection i message. Ova metoda ne zatvara vezu.
+
+        Odgovori registrara vraćaju se metodama register_user
+        i lookup_user i ne prolaze kroz ovaj dispatcher.
+
+        Args:
+            connection (socket.socket): Veza s drugim klijentom.
+            message (SIPMessage): Parsirana signalizacijska poruka.
+
+        Returns:
+            object: Povratna vrijednost odabranog handlera.
+                Značenje zavisi od konkretne operacije.
+                Za INVITE, True označava da treba nastaviti
+                čekanje odluke o dolaznom pozivu.
+
+        Raises:
+            ValueError: Ako komanda nema registrovan handler.
+        """
+        handler = self.handlers.get(message.command)
+
+        if handler is None:
+            raise ValueError(
+                f"Nepodržana signalizacijska poruka: "
+                f"{message.command}"
+            )
+
+        return handler(connection, message)
+
+    def reset_call(self, expected_call_id=None):
+        """Očisti podatke o pozivu i vrati klijenta u IDLE.
+
+        Identifikator se može provjeriti prije čišćenja kako
+        zakašnjela obrada starog poziva ne bi obrisala podatke
+        nekog novog poziva.
+
+        Args:
+            expected_call_id (str | None): Ako je zadan, reset
+                se izvršava samo za odgovarajući tekući poziv.
+
+        Returns:
+            bool: True ako je reset izvršen, inače False.
+
+        Note:
+            Metoda sama zaključava stanje. Ne pozivati je iz
+            bloka koji već drži self.lock, jer threading.Lock
+            nije rekurzivno zaključavanje.
+
+            Čišćenje stanja ne zatvara sokete. Mrežni sloj
+            odvojeno upravlja njihovim životnim ciklusom.
+        """
+        with self.lock:
+            if (
+                expected_call_id is not None
+                and self.call_id != expected_call_id
+            ):
+                return False
+
+            self.state = "IDLE"
+            self.call_id = None
+            self.peer = None
+            self.decision = None
+            self.event.clear()
+
+        return True
