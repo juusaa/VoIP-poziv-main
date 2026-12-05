@@ -1,120 +1,174 @@
 import socket
 
-from client import send_to_registrar
-from call_ringing import parse_message, receive_message
 
-#Pronalazenje adrese drugog korisnika
-def lookup_address(username, target):
+class EndCall:
 
-    message = (
-        "LOOKUP\n"
-        "Call-ID: 200\n"
-        "Seq: 1\n"
-        f"From: {username}\n"
-        f"To: {target}\n\n"
-    )
+    def __init__(self, client):
+        self.client = client
 
-    response = send_to_registrar(message)
+    # Pronalazenje adrese drugog korisnika
+    def lookup_address(self, target):
 
-    command, headers = parse_message(response)
+        response = self.client.lookup_user(target)
 
-    if command == "302 Moved Temporarily":
-        ip, port = headers["Contact"].rsplit(":", 1)
+        return self.client.dispatch(None, response)
+
+    # Obrada uspjesnog LOOKUP odgovora
+    def handle_lookup_success(self, connection, message):
+
+        contact = message.headers.get("Contact")
+
+        if not contact:
+            return None
+
+        ip, port = contact.rsplit(":", 1)
+
         return ip, int(port)
 
-    print("Korisnik nije registrovan.")
-    return None
+    # Obrada neuspjesnog LOOKUP odgovora
+    def handle_lookup_failure(self, connection, message):
 
-#Kreiranje poruke za zavrsetak poziva
-def create_bye(username, target, call_id):
+        print("Korisnik nije registrovan.")
 
-    message = (
-        "BYE\n"
-        f"Call-ID: {call_id}\n"
-        "Seq: 1\n"
-        f"From: {username}\n"
-        f"To: {target}\n\n"
-    )
+        return None
 
-    return message
+    # Zavrsetak uspostavljenog poziva
+    def end_call(self):
 
+        with self.client.lock:
 
-#Zavrsetak uspostavljenog poziva
-def end_call(manager):
+            if self.client.state not in ("ACTIVE", "HELD"):
 
-    #Provjera stanja poziva
-    with manager.lock:
-        if manager.state not in ("ACTIVE", "HELD"):
-            print("Nema aktivnog poziva.")
-            return
+                print("Nema aktivnog poziva.")
+                return False
 
-        username = manager.username
-        target = manager.peer
-        call_id =manager.call_id
+            previous_state = self.client.state
+            call_id = self.client.call_id
+            target = self.client.peer
 
-    #Pronalazenje adrese drugog korisnika
-    address = lookup_address(username, target)
+            self.client.state = "BYE_PENDING"
 
-    if address is None:
-        return
+        try:
 
-    #Kreiranje BYE poruke
-    message = create_bye(username, target, call_id)
+            address = self.lookup_address(target)
 
-    try:
-        #Usostavljanje TCP konekcije
-        with socket.socket(socket.AF_INET,
-                           socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(address)
+            if address is None:
+                return False
 
-            #Slanje BYE poruke
-            sock.sendall(message.encode("utf-8"))
-            print(f"\n---> [POSLANA PORUKA]:\n{message.strip()}")
+            with socket.socket(
+                socket.AF_INET,
+                socket.SOCK_STREAM
+            ) as connection:
 
-            #Prijem odgovora
-            response = receive_message(sock)
-            print(f"<--- [PRIMLJENI ODGOVOR]:\n{response.strip()}")
+                connection.settimeout(5)
+                connection.connect(address)
 
-            command, headers = parse_message(response)
+                message = self.client.call_ringing.create_message(
+                    "BYE", call_id, target
+                )
 
-            #Provjera odgovora
-            if (
-                command == "200 OK"
-                and headers.get("Call-ID") == call_id
-                and headers.get("From") == target
-                and headers.get("To") == username
-            ):
-                print("Poziv uspjesno zavrsen.")
-                manager.reset()
+                self.client.call_ringing.send_message(
+                    connection, message
+                )
 
-            else:
-                print("Zavrsetak poziva nije potvrdjen.")
+                response = self.client.accept_reject.receive_message(
+                    connection
+                )
 
-    except OSError as e:
-        print(f"Greska: {e}")
+                return self.client.dispatch(
+                    connection, response
+                )
 
-#Obrada primljene BYE poruk
-def handle_bye(manager, conn, headers):
+        except (OSError, ValueError) as error:
 
-    caller = headers.get("From")
-    call_id = headers.get("Call-ID")
+            print(f"Greska pri zavrsetku poziva: {error}")
+            return False
 
-    #Provjera podataka o pozivu
-    with manager.lock:
-        if (
-            manager.state not in ("ACTIVE", "HELD")
-            or manager.call_id != call_id
-            or manager.peer != caller
-            or headers.get("To") != manager.username
-        ):
+        finally:
+
+            with self.client.lock:
+
+                if (
+                    self.client.call_id == call_id
+                    and self.client.state == "BYE_PENDING"
+                ):
+                    self.client.state = previous_state
+
+    # Obrada primljene BYE poruke
+    def handle_bye(self, connection, message):
+
+        caller = message.headers.get("From")
+        call_id = message.headers.get("Call-ID")
+
+        with self.client.lock:
+
+            valid = (
+                self.client.state in (
+                    "ACTIVE",
+                    "HELD",
+                    "HOLD_PENDING",
+                    "RESUME_PENDING",
+                    "BYE_PENDING"
+                )
+                and self.client.call_id == call_id
+                and self.client.peer == caller
+                and message.headers.get("To") == self.client.username
+            )
+
+        if not valid:
+
+            response = self.client.call_ringing.create_message(
+                "400 Bad Request",
+                call_id or "0",
+                caller or "unknown"
+            )
+
+            self.client.call_ringing.send_message(
+                connection, response
+            )
+
             print("Neispravan zahtjev za zavrsetak poziva.")
-            return
 
-    #Slanje potvrde
-    manager.send_message(conn, "200 OK", call_id, caller)
+            return False
 
-    print(f"\nKorisnik {caller} je zavrsio poziv.")
+        response = self.client.call_ringing.create_message(
+            "200 OK", call_id, caller
+        )
 
-    #Brisanje podataka o pozivu
-    manager.reset()
+        self.client.call_ringing.send_message(
+            connection, response
+        )
+
+        print(f"Korisnik {caller} je zavrsio poziv.")
+
+        self.client.reset_call(
+            expected_call_id=call_id
+        )
+
+        return True
+
+    # Obrada potvrde zavrsetka poziva
+    def handle_confirmation(self, connection, message):
+
+        with self.client.lock:
+
+            valid = (
+                self.client.state == "BYE_PENDING"
+                and message.headers.get("Call-ID") == self.client.call_id
+                and message.headers.get("From") == self.client.peer
+                and message.headers.get("To") == self.client.username
+            )
+
+            call_id = self.client.call_id
+
+        if not valid:
+            return False
+
+        self.client.reset_call(
+            expected_call_id=call_id
+        )
+
+        print("Poziv uspjesno zavrsen.")
+        print("Stanje: Spreman")
+
+        return True
