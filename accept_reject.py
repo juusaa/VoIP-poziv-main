@@ -1,345 +1,377 @@
 import socket
 import threading
-import uuid
 
-from call_ringing import parse_message, receive_message
+from sip import SIPMessage
 
 
-class CallManager:
+class AcceptReject:
 
-    def __init__(self, username):
-        self.username = username
-        self.state = "IDLE"
-        self.call_id = None
-        self.peer = None
-        self.decision = None
+    def __init__(self, client):
 
-        self.lock = threading.Lock()
-        self.event = threading.Event()
+        self.client = client
 
-    # Kreiranje signalizacijske poruke
-    def create_message(self, command, call_id, target):
+        # Dispatcher za odluku korisnika
+        self.decision_handlers = {
+            "ACCEPT": self.complete_accept,
+            "REJECT": self.complete_reject
+        }
 
-        return (
-            f"{command}\n"
-            f"Call-ID: {call_id}\n"
-            "Seq: 1\n"
-            f"From: {self.username}\n"
-            f"To: {target}\n\n"
-        )
+        # Dispatcher za razlicita znacenja 200 OK
+        self.ok_handlers = {
+            "CALLING": self.confirm_accept,
+            "RINGING": self.confirm_accept,
+            "HOLD_PENDING": self.client.hold_resume.handle_confirmation,
+            "RESUME_PENDING": self.client.hold_resume.handle_confirmation,
+            "BYE_PENDING": self.client.end_call.handle_confirmation
+        }
 
-    # Slanje poruke
-    def send_message(self, conn, command, call_id, target):
+    # Prijem kompletne signalizacijske poruke
+    def receive_message(self, connection):
 
-        message = self.create_message(
-            command, call_id, target
-        )
+        data = bytearray()
 
-        conn.sendall(message.encode("utf-8"))
+        while b"\n\n" not in data and b"\r\n\r\n" not in data:
 
-    # Povratak u stanje spremnosti
-    def reset(self):
+            chunk = connection.recv(1)
 
-        with self.lock:
-            self.state = "IDLE"
-            self.call_id = None
-            self.peer = None
-            self.decision = None
-
-        print("Stanje: Spreman")
-
-    # Prihvatanje poziva
-    def accept_call(self):
-
-        with self.lock:
-
-            if self.state != "INCOMING":
-                print("Nema dolaznog poziva.")
-                return
-
-            self.decision = "ACCEPT"
-            self.state = "CONNECTING"
-            self.event.set()
-
-    # Odbijanje poziva
-    def reject_call(self):
-
-        with self.lock:
-
-            if self.state != "INCOMING":
-                print("Nema dolaznog poziva.")
-                return
-
-            self.decision = "REJECT"
-            self.state = "CONNECTING"
-            self.event.set()
-
-    # Obrada dolaznog poziva
-    def handle_connection(self, conn):
-
-        owns_call = False
-
-        with conn:
-
-            try:
-                conn.settimeout(10)
-
-                data = receive_message(conn)
-                command, headers = parse_message(data)
-
-                # Obrada zavrsetka poziva
-                if command in ("HOLD", "RESUME"):
-                    from hold_resume import handle_hold_resume
-                    handle_hold_resume(self, conn, command, headers)
-                    return
-
-                if command == "BYE":
-                    from end_call import handle_bye
-                    handle_bye(self, conn, headers)
-                    return
-
-                if command != "INVITE":
-                    return
-
-                caller = headers.get("From")
-                call_id = headers.get("Call-ID")
-
-                if (
-                    not caller
-                    or not call_id
-                    or headers.get("To") != self.username
-                ):
-                    return
-
-                with self.lock:
-
-                    # Provjera zauzeca
-                    if self.state != "IDLE":
-
-                        self.send_message(
-                            conn,
-                            "486 Busy Here",
-                            call_id,
-                            caller
-                        )
-
-                        print("Novi poziv odbijen: Zauzet")
-                        return
-
-                    self.state = "INCOMING"
-                    self.call_id = call_id
-                    self.peer = caller
-                    self.decision = None
-                    self.event.clear()
-                    owns_call = True
-
-                # Prikaz dolaznog poziva
-                print(f"\nDolazni poziv od: {caller}")
-                print(f"Call-ID: {call_id}")
-
-                self.send_message(
-                    conn,
-                    "180 Ringing",
-                    call_id,
-                    caller
+            if not chunk:
+                raise ConnectionError(
+                    "Veza prekinuta prije prijema poruke."
                 )
 
-                print("Unesite accept ili reject")
+            data.extend(chunk)
 
-                # Cekanje odluke korisnika
-                if not self.event.wait(timeout=60):
+        return SIPMessage.parse(
+            data.decode("utf-8")
+        )
 
-                    self.send_message(
-                        conn,
-                        "603 Decline",
-                        call_id,
-                        caller
-                    )
+    # Provjera podataka primljene poruke
+    def valid_message(self, message):
 
-                    print("Vrijeme za odgovor je isteklo.")
-                    self.reset()
-                    return
+        with self.client.lock:
 
-                # Prihvatanje poziva
-                if self.decision == "ACCEPT":
+            return (
+                self.client.call_id is not None
+                and message.headers.get("Call-ID") == self.client.call_id
+                and message.headers.get("From") == self.client.peer
+                and message.headers.get("To") == self.client.username
+            )
 
-                    self.send_message(
-                        conn,
-                        "200 OK",
-                        call_id,
-                        caller
-                    )
+    # Prihvatanje dolaznog poziva
+    def accept_call(self):
 
-                    response = receive_message(conn)
-                    command, headers = parse_message(response)
+        with self.client.lock:
 
-                    if (
-                        command == "ACK"
-                        and headers.get("Call-ID") == call_id
-                        and headers.get("From") == caller
-                        and headers.get("To") == self.username
-                    ):
+            if self.client.state != "INCOMING":
+                print("Nema dolaznog poziva.")
+                return False
 
-                        with self.lock:
-                            self.state = "ACTIVE"
+            self.client.decision = "ACCEPT"
+            self.client.state = "CONNECTING"
+            self.client.event.set()
 
-                        print("Poziv prihvacen.")
-                        print("Stanje: Aktivan")
+        return True
 
-                    else:
-                        self.reset()
+    # Odbijanje dolaznog poziva
+    def reject_call(self):
 
-                # Odbijanje poziva
-                elif self.decision == "REJECT":
+        with self.client.lock:
 
-                    self.send_message(
-                        conn,
-                        "603 Decline",
-                        call_id,
-                        caller
-                    )
+            if self.client.state != "INCOMING":
+                print("Nema dolaznog poziva.")
+                return False
 
-                    print("Poziv odbijen.")
-                    self.reset()
+            self.client.decision = "REJECT"
+            self.client.state = "CONNECTING"
+            self.client.event.set()
 
-            except OSError as e:
+        return True
 
-                print(f"Greska: {e}")
+    # Obrada dolaznog INVITE zahtjeva
+    def handle_invite(self, connection, message):
 
-                if owns_call:
-                    self.reset()
+        accepted = self.client.call_ringing.handle_invite(
+            connection, message
+        )
+
+        if not accepted:
+            return False
+
+        call_id = message.headers.get("Call-ID")
+        caller = message.headers.get("From")
+
+        try:
+
+            # Cekanje odluke korisnika
+            if not self.client.event.wait(timeout=60):
+
+                print("Vrijeme za odgovor je isteklo.")
+
+                return self.complete_reject(
+                    connection, call_id, caller
+                )
+
+            with self.client.lock:
+                decision = self.client.decision
+
+            handler = self.decision_handlers.get(decision)
+
+            if handler is None:
+                return False
+
+            return handler(connection, call_id, caller)
+
+        finally:
+
+            with self.client.lock:
+
+                should_reset = (
+                    self.client.call_id == call_id
+                    and self.client.state != "ACTIVE"
+                )
+
+            if should_reset:
+
+                self.client.reset_call(
+                    expected_call_id=call_id
+                )
+
+    # Slanje potvrde prihvatanja poziva
+    def complete_accept(self, connection, call_id, caller):
+
+        response = self.client.call_ringing.create_message(
+            "200 OK", call_id, caller
+        )
+
+        self.client.call_ringing.send_message(
+            connection, response
+        )
+
+        acknowledgment = self.receive_message(connection)
+
+        return self.client.dispatch(
+            connection, acknowledgment
+        )
+
+    # Slanje odgovora za odbijanje poziva
+    def complete_reject(self, connection, call_id, caller):
+
+        response = self.client.call_ringing.create_message(
+            "603 Decline", call_id, caller
+        )
+
+        self.client.call_ringing.send_message(
+            connection, response
+        )
+
+        self.client.reset_call(
+            expected_call_id=call_id
+        )
+
+        print("Poziv odbijen.")
+
+        return False
+
+    # Centralna obrada 200 OK poruke
+    def handle_ok(self, connection, message):
+
+        with self.client.lock:
+            state = self.client.state
+
+        handler = self.ok_handlers.get(state)
+
+        if handler is None:
+            return False
+
+        return handler(connection, message)
+
+    # Obrada potvrde prihvatanja odlaznog poziva
+    def confirm_accept(self, connection, message):
+
+        if not self.valid_message(message):
+            return False
+
+        call_id = message.headers.get("Call-ID")
+        peer = message.headers.get("From")
+
+        acknowledgment = self.client.call_ringing.create_message(
+            "ACK", call_id, peer
+        )
+
+        self.client.call_ringing.send_message(
+            connection, acknowledgment
+        )
+
+        with self.client.lock:
+
+            if self.client.call_id != call_id:
+                return False
+
+            self.client.state = "ACTIVE"
+
+        print("Poziv prihvacen.")
+        print("Stanje: Aktivan")
+
+        return True
+
+    # Obrada ACK poruke
+    def handle_ack(self, connection, message):
+
+        if not self.valid_message(message):
+            return False
+
+        with self.client.lock:
+
+            if (
+                self.client.state != "CONNECTING"
+                or self.client.decision != "ACCEPT"
+                or self.client.call_id != message.headers.get("Call-ID")
+            ):
+                return False
+
+            self.client.state = "ACTIVE"
+
+        print("Poziv prihvacen.")
+        print("Stanje: Aktivan")
+
+        return True
+
+    # Obrada odbijenog poziva
+    def handle_reject(self, connection, message):
+
+        if not self.valid_message(message):
+            return False
+
+        print("Korisnik je odbio poziv.")
+
+        self.client.reset_call(
+            expected_call_id=message.headers.get("Call-ID")
+        )
+
+        return False
+
+    # Obrada zauzetog korisnika
+    def handle_busy(self, connection, message):
+
+        if not self.valid_message(message):
+            return False
+
+        print("Korisnik je zauzet.")
+
+        self.client.reset_call(
+            expected_call_id=message.headers.get("Call-ID")
+        )
+
+        return False
+
+    # Obrada neispravnog zahtjeva
+    def handle_bad_request(self, connection, message):
+
+        print("Zahtjev nije prihvacen.")
+
+        return False
 
     # Upucivanje poziva
     def make_call(self, target, address):
 
-        with self.lock:
-
-            if self.state != "IDLE":
-                print("Vec imate poziv.")
-                return
-
-            call_id = str(uuid.uuid4())
-
-            self.state = "CALLING"
-            self.call_id = call_id
-            self.peer = target
+        call_id = None
 
         try:
 
             with socket.socket(
                 socket.AF_INET,
                 socket.SOCK_STREAM
-            ) as sock:
+            ) as connection:
 
-                sock.settimeout(70)
-                sock.connect(address)
+                connection.settimeout(70)
+                connection.connect(address)
 
-                self.send_message(
-                    sock,
-                    "INVITE",
-                    call_id,
-                    target
+                call_id = self.client.call_ringing.initiate_call(
+                    connection, target
                 )
 
-                print(f"Pozivanje korisnika {target}...")
-                print(f"Call-ID: {call_id}")
+                while True:
 
-                # Citanje pojedinacnih TCP poruka
-                with sock.makefile(
-                    "r", encoding="utf-8"
-                ) as stream:
+                    response = self.receive_message(connection)
 
-                    while True:
+                    result = self.client.dispatch(
+                        connection, response
+                    )
 
-                        lines = []
+                    with self.client.lock:
 
-                        while True:
-
-                            line = stream.readline()
-
-                            if not line:
-                                break
-
-                            if line == "\n":
-                                break
-
-                            lines.append(line)
-
-                        if not lines:
-                            self.reset()
-                            return
-
-                        response = "".join(lines)
-
-                        command, headers = parse_message(
-                            response
+                        waiting = (
+                            self.client.call_id == call_id
+                            and self.client.state in (
+                                "CALLING", "RINGING"
+                            )
                         )
 
-                        if (
-                            headers.get("Call-ID") != call_id
-                            or headers.get("From") != target
-                            or headers.get("To") != self.username
-                        ):
-                            self.reset()
-                            return
+                    if not waiting:
+                        return result
 
-                        if command == "180 Ringing":
+                    if result is False:
+                        return False
 
-                            with self.lock:
-                                self.state = "RINGING"
+        except (OSError, ValueError, RuntimeError) as error:
 
-                            print("Stanje: Zvoni")
+            print(f"Greska pri pozivanju: {error}")
 
-                        elif command == "200 OK":
+            return False
 
-                            self.send_message(
-                                sock,
-                                "ACK",
-                                call_id,
-                                target
-                            )
+        finally:
 
-                            with self.lock:
-                                self.state = "ACTIVE"
+            with self.client.lock:
 
-                            print("Poziv prihvacen.")
-                            print("Stanje: Aktivan")
-                            return
+                should_reset = (
+                    call_id is not None
+                    and self.client.call_id == call_id
+                    and self.client.state in (
+                        "CALLING", "RINGING"
+                    )
+                )
 
-                        elif command == "603 Decline":
+            if should_reset:
 
-                            print("Korisnik je odbio poziv.")
-                            self.reset()
-                            return
+                self.client.reset_call(
+                    expected_call_id=call_id
+                )
 
-                        elif command == "486 Busy Here":
+    # Obrada dolazne TCP konekcije
+    def handle_connection(self, connection):
 
-                            print("Korisnik je zauzet.")
-                            self.reset()
-                            return
+        with connection:
 
-                        else:
-                            self.reset()
-                            return
+            try:
 
-        except OSError as e:
+                connection.settimeout(70)
 
-            print(f"Greska pri pozivanju: {e}")
-            self.reset()
+                message = self.receive_message(connection)
+
+                return self.client.dispatch(
+                    connection, message
+                )
+
+            except (OSError, ValueError) as error:
+
+                print(f"Greska: {error}")
+
+                return False
 
     # Osluskivanje dolaznih poziva
-    def listen(self, server_sock):
+    def listen(self, server_socket):
 
         while True:
 
             try:
-                conn, addr = server_sock.accept()
+
+                connection, address = server_socket.accept()
 
             except OSError:
                 break
 
             threading.Thread(
                 target=self.handle_connection,
-                args=(conn,),
+                args=(connection,),
                 daemon=True
             ).start()
