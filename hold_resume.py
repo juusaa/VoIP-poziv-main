@@ -1,68 +1,88 @@
 import socket
 
 
-class HoldResumeMixin:
+class HoldResume:
 
-    # Nazivi stanja za prikaz korisniku
     STATE_NAMES = {
         "ACTIVE": "Aktivan",
         "HELD": "Na čekanju"
     }
 
-    # Dozvoljeni prelazi izmedju stanja
     TRANSITIONS = {
         "HOLD": ("ACTIVE", "HELD", "HOLD_PENDING"),
-        "RESUME": ("HELD", "ACTIVE", "RESUME_PENDING"),
+        "RESUME": ("HELD", "ACTIVE", "RESUME_PENDING")
     }
 
-    # Obrada primljene HOLD poruke
-    def handle_hold(self, message, conn):
+    def __init__(self, client):
+        self.client = client
 
-        return self._handle_state_change(
-            message, conn, "HOLD"
+    # Obrada primljene HOLD poruke
+    def handle_hold(self, connection, message):
+
+        return self.handle_state_change(
+            connection, message, "HOLD"
         )
 
     # Obrada primljene RESUME poruke
-    def handle_resume(self, message, conn):
+    def handle_resume(self, connection, message):
 
-        return self._handle_state_change(
-            message, conn, "RESUME"
+        return self.handle_state_change(
+            connection, message, "RESUME"
         )
 
-    # Zajednicka metoda za obradu promjene stanja
-    def _handle_state_change(self, message, conn, command):
+    # Obrada promjene stanja poziva
+    def handle_state_change(self, connection, message, command):
 
         expected, target, pending = self.TRANSITIONS[command]
 
-        with self.lock:
+        call_id = message.headers.get("Call-ID")
+        sender = message.headers.get("From")
+
+        with self.client.lock:
 
             valid = (
-                self.state == expected
-                and self._valid_peer_message(message)
+                self.client.state == expected
+                and self.client.call_id == call_id
+                and self.client.peer == sender
+                and message.headers.get("To") == self.client.username
             )
 
             if valid:
-                self.state = target
+                self.client.state = target
 
-        # Neispravna komanda za trenutno stanje
         if not valid:
 
-            self.send_message(
-                conn,
+            response = self.client.call_ringing.create_message(
                 "400 Bad Request",
-                message.headers.get("Call-ID") or "0",
-                message.headers.get("From") or "unknown"
+                call_id or "0",
+                sender or "unknown"
+            )
+
+            self.client.call_ringing.send_message(
+                connection, response
             )
 
             return False
 
-        # Potvrda promjene stanja
-        self.send_message(
-            conn,
-            "200 OK",
-            self.call_id,
-            self.peer
+        response = self.client.call_ringing.create_message(
+            "200 OK", call_id, sender
         )
+
+        try:
+            self.client.call_ringing.send_message(
+                connection, response
+            )
+
+        except OSError:
+
+            with self.client.lock:
+                if (
+                    self.client.call_id == call_id
+                    and self.client.state == target
+                ):
+                    self.client.state = expected
+
+            raise
 
         print(f"Stanje: {self.STATE_NAMES[target]}")
 
@@ -81,72 +101,49 @@ class HoldResumeMixin:
     # Slanje zahtjeva za promjenu stanja
     def change_hold_state(self, command):
 
-        expected, target_state, pending = self.TRANSITIONS[command]
+        expected, target, pending = self.TRANSITIONS[command]
 
-        with self.lock:
+        with self.client.lock:
 
-            if self.state != expected:
-
+            if self.client.state != expected:
                 print("Komanda nije dozvoljena u trenutnom stanju.")
                 return False
 
-            call_id = self.call_id
-            peer = self.peer
+            call_id = self.client.call_id
+            peer = self.client.peer
 
-            self.state = pending
+            self.client.state = pending
 
         try:
 
-            # Pronalazenje adrese drugog korisnika
-            address = self.lookup_address(peer)
+            address = self.client.end_call.lookup_address(peer)
 
             if address is None:
                 return False
 
-            # Uspostavljanje TCP konekcije
             with socket.socket(
                 socket.AF_INET,
                 socket.SOCK_STREAM
-            ) as sock:
+            ) as connection:
 
-                sock.settimeout(5)
-                sock.connect(address)
+                connection.settimeout(5)
+                connection.connect(address)
 
-                # Slanje HOLD ili RESUME poruke
-                self.send_message(
-                    sock, command, call_id, peer
+                message = self.client.call_ringing.create_message(
+                    command, call_id, peer
                 )
 
-                # Prijem odgovora
-                response = self.receive_message(sock)
-
-            with self.lock:
-
-                # Druga strana je u medjuvremenu
-                # mogla zavrsiti poziv
-                if (
-                    self.call_id != call_id
-                    or self.state != pending
-                ):
-                    return False
-
-                valid = (
-                    response.command == "200 OK"
-                    and response.headers.get("Call-ID") == call_id
-                    and response.headers.get("From") == peer
-                    and response.headers.get("To") == self.username
+                self.client.call_ringing.send_message(
+                    connection, message
                 )
 
-                if valid:
-                    self.state = target_state
+                response = self.client.accept_reject.receive_message(
+                    connection
+                )
 
-            if valid:
-
-                print(f"Stanje: {self.STATE_NAMES[target_state]}")
-                return True
-
-            print("Promjena stanja nije potvrdjena.")
-            return False
+                return self.client.dispatch(
+                    connection, response
+                )
 
         except (OSError, ValueError) as error:
 
@@ -155,12 +152,40 @@ class HoldResumeMixin:
 
         finally:
 
-            # Povratak u prethodno stanje ako
-            # promjena nije uspjesno izvrsena
-            with self.lock:
+            with self.client.lock:
 
                 if (
-                    self.call_id == call_id
-                    and self.state == pending
+                    self.client.call_id == call_id
+                    and self.client.state == pending
                 ):
-                    self.state = expected
+                    self.client.state = expected
+
+    # Obrada potvrde HOLD ili RESUME zahtjeva
+    def handle_confirmation(self, connection, message):
+
+        pending_transitions = {
+            "HOLD_PENDING": "HELD",
+            "RESUME_PENDING": "ACTIVE"
+        }
+
+        with self.client.lock:
+
+            target = pending_transitions.get(
+                self.client.state
+            )
+
+            valid = (
+                target is not None
+                and message.headers.get("Call-ID") == self.client.call_id
+                and message.headers.get("From") == self.client.peer
+                and message.headers.get("To") == self.client.username
+            )
+
+            if not valid:
+                return False
+
+            self.client.state = target
+
+        print(f"Stanje: {self.STATE_NAMES[target]}")
+
+        return True
