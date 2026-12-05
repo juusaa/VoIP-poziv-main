@@ -31,14 +31,18 @@ Ograničenja:
     korisnički interfejs. Registracija sama ne otvara port
     naveden u Reply-To zaglavlju.
 
-    Dispatcher trenutno registruje INVITE i 180 Ringing.
-    Preostali handleri dodaju se tokom povezivanja modula.
+    Dispatcher registruje početak poziva, odgovore, završetak,
+    čekanje i nastavak. Program za pokretanje i dalje mora
+    pripremiti slušajući soket i korisnički interfejs.
 """
 
 import socket
 import threading
 
 from call_ringing import CallRinging
+from accept_reject import AcceptReject
+from end_call import EndCall
+from hold_resume import HoldResume
 from sip import SIPMessage
 
 
@@ -66,6 +70,9 @@ class VoIPClient:
         lock: Zaključavanje zajedničkog stanja poziva.
         event: Događaj za obavještavanje o odluci korisnika.
         call_ringing (CallRinging): Obrada početka poziva.
+        end_call (EndCall): Pronalaženje adrese i završetak poziva.
+        hold_resume (HoldResume): Čekanje i nastavak poziva.
+        accept_reject (AcceptReject): Uspostavljanje poziva i mrežni prijem.
         handlers (dict): Rječnik komandi i pripadajućih metoda.
     """
 
@@ -109,11 +116,26 @@ class VoIPClient:
 
         self.call_ringing = CallRinging(self)
 
-        # Preostali moduli proširuju ovaj rječnik svojim
-        # handlerima, bez uvođenja if/elif lanca.
+        # AcceptReject u konstruktoru koristi ove komponente.
+        self.end_call = EndCall(self)
+        self.hold_resume = HoldResume(self)
+        self.accept_reject = AcceptReject(self)
+
+        # Svi handleri koriste isti objekat i stanje poziva.
+        # INVITE ulazi kroz AcceptReject radi čekanja odluke.
         self.handlers = {
-            "INVITE": self.call_ringing.handle_invite,
+            "INVITE": self.accept_reject.handle_invite,
             "180 Ringing": self.call_ringing.handle_ringing,
+            "200 OK": self.accept_reject.handle_ok,
+            "ACK": self.accept_reject.handle_ack,
+            "603 Decline": self.accept_reject.handle_reject,
+            "486 Busy Here": self.accept_reject.handle_busy,
+            "400 Bad Request": self.accept_reject.handle_bad_request,
+            "302 Moved Temporarily": self.end_call.handle_lookup_success,
+            "404 Not Found": self.end_call.handle_lookup_failure,
+            "BYE": self.end_call.handle_bye,
+            "HOLD": self.hold_resume.handle_hold,
+            "RESUME": self.hold_resume.handle_resume,
         }
 
     def send_to_registrar(self, message):
@@ -233,8 +255,9 @@ class VoIPClient:
         Svi handleri primaju istu kombinaciju argumenata:
         connection i message. Ova metoda ne zatvara vezu.
 
-        Odgovori registrara vraćaju se metodama register_user
-        i lookup_user i ne prolaze kroz ovaj dispatcher.
+        register_user i lookup_user vraćaju odgovor pozivaocu.
+        EndCall.lookup_address prosljeđuje LOOKUP odgovor ovom
+        dispatcheru, uz connection=None.
 
         Args:
             connection (socket.socket): Veza s drugim klijentom.
@@ -243,8 +266,8 @@ class VoIPClient:
         Returns:
             object: Povratna vrijednost odabranog handlera.
                 Značenje zavisi od konkretne operacije.
-                Za INVITE, True označava da treba nastaviti
-                čekanje odluke o dolaznom pozivu.
+                INVITE handler obuhvata zvonjenje i čekanje odluke.
+                LOOKUP handler vraća adresu ili None.
 
         Raises:
             ValueError: Ako komanda nema registrovan handler.
